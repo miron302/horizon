@@ -1,0 +1,223 @@
+name: friends release
+# One workflow for this fork: builds the game and the launcher for every platform on GitHub's own
+# runners, signs the checksums with this repo's RELEASE_SIGNING_KEY (environment `release`), and
+# publishes two releases the launcher understands:
+#   - the game as the Nightly: tag `nightly`, title "Nightly <date> · <commit>"
+#   - the launcher: tag `launcher@<version>`
+# Run it from the Actions tab ("Run workflow") or: gh workflow run friends-release.yml -f launcher_version=0.3.0
+on:
+  workflow_dispatch:
+    inputs:
+      launcher_version:
+        description: Launcher version (X.Y.Z), must be new
+        type: string
+        default: 0.3.0
+permissions:
+  contents: read
+concurrency:
+  group: friends-release
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      date: ${{ steps.m.outputs.date }}
+      short: ${{ steps.m.outputs.short }}
+    steps:
+      - id: m
+        run: |
+          echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+          echo "short=${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+
+  game:
+    needs: meta
+    name: game ${{ matrix.name }}
+    continue-on-error: ${{ matrix.optional == true }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux, os: ubuntu-22.04, dir: horizon-linux-x86_64, asset: horizon-linux-x86_64.tar.gz }
+          - { name: windows, os: windows-latest, dir: horizon-windows-x64, asset: horizon-windows-x64.zip, exe: .exe, rustflags: -C target-feature=+crt-static }
+          - { name: windows-arm64, os: windows-11-arm, dir: horizon-windows-arm64, asset: horizon-windows-arm64.zip, exe: .exe, rustflags: -C target-feature=+crt-static, optional: true }
+          - { name: macos, os: macos-15, dir: horizon-macos-arm64, asset: horizon-macos-arm64.zip }
+          - { name: macos-x64, os: macos-15, target: x86_64-apple-darwin, dir: horizon-macos-x64, asset: horizon-macos-x64.zip }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      HORIZON_VERSION: nightly-${{ needs.meta.outputs.date }}
+      HORIZON_NIGHTLY: ${{ needs.meta.outputs.date }} ${{ needs.meta.outputs.short }}
+      BIN: ${{ matrix.target && format('target/{0}/release', matrix.target) || 'target/release' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: game-${{ matrix.name }}
+      - name: ALSA and udev headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+      - name: Build
+        run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} -p horizon-client -p horizon-client-lib --bin horizon-client --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
+      - name: Package
+        run: |
+          set -euo pipefail
+          # exporters/ is committed (Horizon's own compiled classes, built for this commit).
+          cargo run --locked -p xtask -- package "$BIN/horizon-client${{ matrix.exe }}" "dist/${{ matrix.dir }}"
+          cd dist
+          case "${{ matrix.asset }}" in
+            *.tar.gz) tar czf "${{ matrix.asset }}" "${{ matrix.dir }}" ;;
+            *) if [[ "$RUNNER_OS" == Windows ]]; then 7z a -tzip "${{ matrix.asset }}" "${{ matrix.dir }}" > /dev/null
+               else ditto -c -k --norsrc --noextattr --noqtn --keepParent "${{ matrix.dir }}" "${{ matrix.asset }}"; fi ;;
+          esac
+          ls -l "${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 3
+
+  launcher:
+    needs: meta
+    name: launcher ${{ matrix.name }}
+    continue-on-error: ${{ matrix.optional == true }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux, os: ubuntu-22.04, asset: horizon-launcher-linux-x86_64.tar.gz, binary: horizon-launcher }
+          - { name: windows, os: windows-latest, asset: horizon-launcher-windows-x64.zip, binary: horizon-launcher.exe, setup_asset: horizon-launcher-setup.exe, rustflags: -C target-feature=+crt-static }
+          - { name: windows-arm64, os: windows-11-arm, asset: horizon-launcher-windows-arm64.zip, binary: horizon-launcher.exe, setup_asset: horizon-launcher-setup-arm64.exe, rustflags: -C target-feature=+crt-static, optional: true }
+          - { name: macos, os: macos-15, asset: horizon-launcher-macos-arm64.zip, binary: horizon-launcher, mac_arch: arm64 }
+          - { name: macos-x64, os: macos-15, target: x86_64-apple-darwin, asset: horizon-launcher-macos-x64.zip, binary: horizon-launcher, mac_arch: x64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      BIN: ${{ matrix.target && format('target/{0}/release', matrix.target) || 'target/release' }}
+      # Microsoft sign-in app. A repository variable, so it can be swapped for your own Azure app later.
+      HORIZON_MSA_CLIENT_ID: ${{ vars.HORIZON_MSA_CLIENT_ID }}
+      HORIZON_LAUNCHER_VERSION: ${{ inputs.launcher_version }}
+      HORIZON_LAUNCHER_TAG: launcher@${{ inputs.launcher_version }}
+    defaults:
+      run:
+        working-directory: launcher
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher
+          shared-key: launcher-${{ matrix.name }}
+      - name: Linux libraries GPUI links to
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev patchelf
+      - name: Metal shaders at run time if the runner has no Metal toolchain
+        if: runner.os == 'macOS'
+        run: |
+          if ! xcrun metal --version > /dev/null 2>&1; then
+            echo "LAUNCHER_FEATURES=gpui_platform/runtime_shaders" >> "$GITHUB_ENV"
+          fi
+      - name: Build
+        run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} ${LAUNCHER_FEATURES:+--features "$LAUNCHER_FEATURES"}
+      - name: Package
+        run: |
+          set -euo pipefail
+          rm -rf dist out && mkdir -p out dist
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            python3 -m venv "$RUNNER_TEMP/dmg" && "$RUNNER_TEMP/dmg/bin/pip" install --quiet dmgbuild==1.6.5
+            DMGBUILD="$RUNNER_TEMP/dmg/bin/dmgbuild" ../packaging/macos/package.sh "$BIN/${{ matrix.binary }}" "$HORIZON_LAUNCHER_VERSION" out ${{ matrix.mac_arch }}
+            rm -rf out/Horizon.app
+          else
+            if [[ "$RUNNER_OS" == "Linux" ]]; then
+              ../packaging/linux/appimage.sh "$BIN/${{ matrix.binary }}" "$HORIZON_LAUNCHER_VERSION" out || echo "::warning::AppImage failed; the .tar.gz still ships"
+            fi
+            cp "$BIN/${{ matrix.binary }}" dist/
+            if [[ "${{ matrix.asset }}" == *.tar.gz ]]; then (cd dist && tar czf ../out/${{ matrix.asset }} ${{ matrix.binary }})
+            else (cd dist && 7z a ../out/${{ matrix.asset }} ${{ matrix.binary }} > /dev/null); fi
+            if [[ -n "${{ matrix.setup_asset }}" ]]; then cp "$BIN/${{ matrix.binary }}" "out/${{ matrix.setup_asset }}"; fi
+          fi
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: launcher-${{ matrix.name }}
+          path: launcher/out/*
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [meta, game, launcher]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DATE: ${{ needs.meta.outputs.date }}
+      SHORT: ${{ needs.meta.outputs.short }}
+      LAUNCHER_TAG: launcher@${{ inputs.launcher_version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          path: game
+          pattern: horizon-[lmw]*
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          path: launcher-dist
+          pattern: launcher-*
+          merge-multiple: true
+      - name: Required builds are all here
+        run: |
+          for f in game/horizon-linux-x86_64.tar.gz game/horizon-windows-x64.zip game/horizon-macos-arm64.zip game/horizon-macos-x64.zip \
+                   launcher-dist/horizon-launcher-linux-x86_64.tar.gz launcher-dist/horizon-launcher-windows-x64.zip \
+                   launcher-dist/horizon-launcher-macos-arm64.zip launcher-dist/horizon-launcher-macos-x64.zip; do
+            [[ -f "$f" ]] || { echo "::error::$f is missing"; exit 1; }
+          done
+          ls -l game launcher-dist
+      - name: Sign the game (Nightly) and the launcher
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          ALSO_FOR="nightly-$DATE-$SHORT" bash tools/ci/sign_release.sh nightly game/horizon-*
+          bash tools/ci/sign_release.sh "$LAUNCHER_TAG" launcher-dist/horizon-launcher-*
+      - name: Check the signatures as the launcher does
+        run: |
+          set -euo pipefail
+          cargo run --locked --quiet -p horizon-release-sign -- verify --tag "nightly-$DATE-$SHORT" --signature SHA256SUMS.v2.sig game
+          cargo run --locked --quiet -p horizon-release-sign -- verify --tag "$LAUNCHER_TAG" launcher-dist
+      - name: Publish the game as the Nightly
+        run: |
+          set -euo pipefail
+          gh release delete nightly --yes --cleanup-tag 2>/dev/null || true
+          gh release create nightly --target "$GITHUB_SHA" --title "Nightly $DATE · $SHORT" \
+            --notes "Horizon game build $DATE ($SHORT). Install it from the Horizon launcher." \
+            game/horizon-* game/SHA256SUMS game/SHA256SUMS.sig game/SHA256SUMS.v2.sig
+      - name: Publish the launcher
+        run: |
+          set -euo pipefail
+          gh release create "$LAUNCHER_TAG" --target "$GITHUB_SHA" --title "Horizon Launcher ${{ inputs.launcher_version }}" \
+            --latest=true --notes-file .github/FRIENDS_RELEASE_NOTES.md \
+            launcher-dist/horizon-launcher-* launcher-dist/SHA256SUMS launcher-dist/SHA256SUMS.sig
