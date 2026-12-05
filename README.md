@@ -1,5 +1,3 @@
-> **This is a community copy of Horizon** kept by Akshar-Tamhankar after the original repository (github.com/horizon-rust/horizon) went offline on 2026-11-28. It's the original MIT-licensed code at commit `fdc87ae`, pointed at this repository for updates and downloads, with releases signed by this repository's own key. It is not the official project and is not maintained by the original authors. **To play, grab the launcher from [Releases](https://github.com/Akshar-Tamhankar/horizon/releases).**
-
 <p align="center">
   <img src="docs/media/banner.webp" alt="Horizon: the game you know, rebuilt in Rust" width="100%">
 </p>
